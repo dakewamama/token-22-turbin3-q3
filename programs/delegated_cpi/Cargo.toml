@@ -1,0 +1,40 @@
+[package]
+name = "delegated_cpi"
+version = "0.1.0"
+description = "Minimal Anchor program executing delegated SPL Token-2022 transfer_checked_with_fee via CPI with CPI Guard compatibility"
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "delegated_cpi"
+
+[features]
+default = []
+cpi = ["no-entrypoint"]
+no-entrypoint = []
+no-log-ix-name = []
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
+anchor-debug = []
+custom-heap = []
+custom-panic = []
+
+[dependencies]
+anchor-lang = "1.2.0"
+anchor-spl = { version = "1.2.0", features = ["token_2022", "token_2022_extensions"] }
+
+[dev-dependencies]
+t22 = { path = "../t22", features = ["no-entrypoint"] }
+litesvm = "0.16.0"
+solana-keypair = "3.1.2"
+solana-message = "4"
+solana-signer = "3.0.1"
+solana-transaction = "4.1.4"
+solana-account = "4"
+solana-system-interface = "3.2"
+solana-clock = "3"
+t22new = { package = "spl-token-2022-interface", version = "3.1" }
+ataif = { package = "spl-associated-token-account-interface", version = "2.0" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

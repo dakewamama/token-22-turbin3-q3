@@ -1091,6 +1091,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "delegated_cpi"
+version = "0.1.0"
+dependencies = [
+ "anchor-lang",
+ "anchor-spl",
+ "litesvm",
+ "solana-account",
+ "solana-clock",
+ "solana-keypair",
+ "solana-message",
+ "solana-signer",
+ "solana-system-interface 3.2.0",
+ "solana-transaction",
+ "spl-associated-token-account-interface",
+ "spl-token-2022-interface 3.1.1",
+ "t22",
+]
+
+[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4448,6 +4467,7 @@ dependencies = [
  "bytemuck",
  "litesvm",
  "solana-account",
+ "solana-clock",
  "solana-compute-budget-interface",
  "solana-keypair",
  "solana-message",
@@ -4456,6 +4476,7 @@ dependencies = [
  "solana-transaction",
  "solana-zk-elgamal-proof-interface",
  "solana-zk-sdk 7.0.1",
+ "spl-associated-token-account-interface",
  "spl-token-2022-interface 3.1.1",
  "spl-token-confidential-transfer-proof-extraction 0.6.1",
  "spl-token-confidential-transfer-proof-generation 0.6.1",

@@ -2,17 +2,22 @@
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::program::invoke;
 use anchor_spl::token_interface::{
-    approve, initialize_mint2, mint_close_authority_initialize, spl_token_2022, transfer_checked, transfer_fee_initialize, Approve,
-    InitializeMint2, Mint, MintCloseAuthorityInitialize, TokenInterface, TransferChecked, TransferFeeInitialize,
+    approve, default_account_state_initialize, freeze_account, initialize_mint2,
+    metadata_pointer_initialize, mint_close_authority_initialize, permanent_delegate_initialize,
+    spl_token_2022, thaw_account, transfer_checked, transfer_checked_with_fee,
+    transfer_fee_initialize, Approve, DefaultAccountStateInitialize, FreezeAccount,
+    InitializeMint2, MetadataPointerInitialize, Mint, MintCloseAuthorityInitialize,
+    PermanentDelegateInitialize, ThawAccount, TokenInterface, TransferChecked,
+    TransferCheckedWithFee, TransferFeeInitialize,
 };
 use spl_token_2022::{
     extension::{
         confidential_transfer::{instruction as confidential_instruction, DecryptableBalance},
         confidential_transfer_fee::instruction as confidential_fee_instruction,
-        transfer_fee::TransferFeeConfig, BaseStateWithExtensions, ExtensionType,
-        StateWithExtensions,
+        transfer_fee::TransferFeeConfig,
+        BaseStateWithExtensions, ExtensionType, StateWithExtensions,
     },
-    state::Mint as MintState,
+    state::{Account as TokenAccountState, AccountState, Mint as MintState},
 };
 
 // The length of a ciphertext which is how a decryptable balance is represented in the account data
@@ -496,8 +501,506 @@ pub mod t22 {
         );
         Ok(())
     }
- 
-  
+
+    // =========================================================================
+    // Tasks 1–4: Standard Remittance Mint
+    // =========================================================================
+
+    /// Creates the Standard Remittance Mint stacking four extensions:
+    ///   1. TransferFeeConfig
+    ///   2. MetadataPointer (pointed at the mint itself)
+    ///   3. DefaultAccountState (AccountState::Frozen)
+    ///   4. MintCloseAuthority
+    ///
+    /// Exact account byte size is computed via
+    /// `ExtensionType::try_calculate_account_len::<MintState>`, and every
+    /// extension initializer runs strictly BEFORE `initialize_mint2`.
+    pub fn create_remittance_mint(
+        ctx: Context<CreateRemittanceMint>,
+        decimals: u8,
+        basis_points: u16,
+        maximum_fee: u64,
+    ) -> Result<()> {
+        let extensions = [
+            ExtensionType::TransferFeeConfig,
+            ExtensionType::MetadataPointer,
+            ExtensionType::DefaultAccountState,
+            ExtensionType::MintCloseAuthority,
+        ];
+
+        // Phase 1: Exact byte allocation for the mint + all 4 extensions.
+        let space = ExtensionType::try_calculate_account_len::<MintState>(&extensions)?;
+        let lamports = Rent::get()?.minimum_balance(space);
+
+        anchor_lang::system_program::create_account(
+            CpiContext::new(
+                ctx.accounts.system_program.key(),
+                anchor_lang::system_program::CreateAccount {
+                    from: ctx.accounts.payer.to_account_info(),
+                    to: ctx.accounts.mint.to_account_info(),
+                },
+            ),
+            lamports,
+            space as u64,
+            &ctx.accounts.token_program.key(),
+        )?;
+
+        let mint_info = ctx.accounts.mint.to_account_info();
+        let token_program_info = ctx.accounts.token_program.to_account_info();
+        let token_program_key = ctx.accounts.token_program.key();
+
+        // Phase 2: Initialize every extension strictly BEFORE initialize_mint2.
+        transfer_fee_initialize(
+            CpiContext::new(
+                token_program_key,
+                TransferFeeInitialize {
+                    token_program_id: token_program_info.clone(),
+                    mint: mint_info.clone(),
+                },
+            ),
+            Some(&ctx.accounts.fee_config_authority.key()),
+            Some(&ctx.accounts.withdraw_withheld_authority.key()),
+            basis_points,
+            maximum_fee,
+        )?;
+
+        metadata_pointer_initialize(
+            CpiContext::new(
+                token_program_key,
+                MetadataPointerInitialize {
+                    token_program_id: token_program_info.clone(),
+                    mint: mint_info.clone(),
+                },
+            ),
+            Some(ctx.accounts.payer.key()),
+            Some(ctx.accounts.mint.key()),
+        )?;
+
+        default_account_state_initialize(
+            CpiContext::new(
+                token_program_key,
+                DefaultAccountStateInitialize {
+                    token_program_id: token_program_info.clone(),
+                    mint: mint_info.clone(),
+                },
+            ),
+            &AccountState::Frozen,
+        )?;
+
+        mint_close_authority_initialize(
+            CpiContext::new(
+                token_program_key,
+                MintCloseAuthorityInitialize {
+                    token_program_id: token_program_info,
+                    mint: mint_info.clone(),
+                },
+            ),
+            Some(&ctx.accounts.close_authority.key()),
+        )?;
+
+        // Phase 3: Seal the mint with freeze_authority set (required by DefaultAccountState).
+        initialize_mint2(
+            CpiContext::new(token_program_key, InitializeMint2 { mint: mint_info }),
+            decimals,
+            &ctx.accounts.payer.key(),
+            Some(&ctx.accounts.freeze_authority.key()),
+        )?;
+
+        msg!(
+            "remittance mint {} created ({} bytes, {} bps, max_fee {})",
+            ctx.accounts.mint.key(),
+            space,
+            basis_points,
+            maximum_fee
+        );
+        Ok(())
+    }
+
+    /// Individual KYC unfreeze path: thaws a single user's token account using
+    /// `thaw_account` signed by `freeze_authority` without altering the
+    /// mint-level `DefaultAccountState` (`AccountState::Frozen`).
+    pub fn kyc_unfreeze_account(ctx: Context<KycUnfreezeAccount>) -> Result<()> {
+        {
+            let mint_info = ctx.accounts.mint.to_account_info();
+            let mint_data = mint_info.try_borrow_data()?;
+            let mint_state = StateWithExtensions::<MintState>::unpack(&mint_data)?;
+            require!(
+                Option::<Pubkey>::from(mint_state.base.freeze_authority)
+                    == Some(ctx.accounts.freeze_authority.key()),
+                MintError::InvalidFreezeAuthority
+            );
+
+            let token_info = ctx.accounts.token_account.to_account_info();
+            let token_data = token_info.try_borrow_data()?;
+            let token_state = StateWithExtensions::<TokenAccountState>::unpack(&token_data)?;
+            require_keys_eq!(
+                token_state.base.mint,
+                ctx.accounts.mint.key(),
+                MintError::MintMismatch
+            );
+            require!(
+                token_state.base.state == AccountState::Frozen,
+                MintError::AccountNotFrozen
+            );
+        }
+
+        thaw_account(CpiContext::new(
+            ctx.accounts.token_program.key(),
+            ThawAccount {
+                account: ctx.accounts.token_account.to_account_info(),
+                mint: ctx.accounts.mint.to_account_info(),
+                authority: ctx.accounts.freeze_authority.to_account_info(),
+            },
+        ))?;
+
+        msg!(
+            "KYC unfreeze completed for account {}",
+            ctx.accounts.token_account.key()
+        );
+        Ok(())
+    }
+
+    /// Executes a fee-checked remittance transfer exclusively via
+    /// `transfer_checked_with_fee`, computing the expected fee dynamically via
+    /// `transfer_fee_config.calculate_epoch_fee(clock.epoch, amount)`.
+    pub fn remittance_transfer_with_fee(
+        ctx: Context<RemittanceTransferWithFee>,
+        amount: u64,
+    ) -> Result<()> {
+        let (decimals, expected_fee) = {
+            let mint_info = ctx.accounts.mint.to_account_info();
+            let mint_data = mint_info.try_borrow_data()?;
+            let mint_state = StateWithExtensions::<MintState>::unpack(&mint_data)?;
+
+            let source_info = ctx.accounts.source.to_account_info();
+            let source_data = source_info.try_borrow_data()?;
+            let source_state = StateWithExtensions::<TokenAccountState>::unpack(&source_data)?;
+            require_keys_eq!(
+                source_state.base.mint,
+                ctx.accounts.mint.key(),
+                MintError::MintMismatch
+            );
+
+            let dest_info = ctx.accounts.destination.to_account_info();
+            let dest_data = dest_info.try_borrow_data()?;
+            let dest_state = StateWithExtensions::<TokenAccountState>::unpack(&dest_data)?;
+            require_keys_eq!(
+                dest_state.base.mint,
+                ctx.accounts.mint.key(),
+                MintError::MintMismatch
+            );
+
+            let fee_config = mint_state.get_extension::<TransferFeeConfig>()?;
+            let clock = Clock::get()?;
+            let fee = fee_config
+                .calculate_epoch_fee(clock.epoch, amount)
+                .ok_or(MintError::FeeCalculationOverflow)?;
+            (mint_state.base.decimals, fee)
+        };
+
+        transfer_checked_with_fee(
+            CpiContext::new(
+                ctx.accounts.token_program.key(),
+                TransferCheckedWithFee {
+                    token_program_id: ctx.accounts.token_program.to_account_info(),
+                    source: ctx.accounts.source.to_account_info(),
+                    mint: ctx.accounts.mint.to_account_info(),
+                    destination: ctx.accounts.destination.to_account_info(),
+                    authority: ctx.accounts.authority.to_account_info(),
+                },
+            ),
+            amount,
+            decimals,
+            expected_fee,
+        )?;
+
+        msg!(
+            "remittance transfer: amount={}, expected_fee={}",
+            amount,
+            expected_fee
+        );
+        Ok(())
+    }
+
+    // =========================================================================
+    // Tasks 5–6: Confidential + Seizure Mint Re-Issue
+    // =========================================================================
+
+    /// Re-issues the remittance mint carrying forward all 4 extensions from
+    /// Tasks 1–4 plus:
+    ///   5. PermanentDelegate (seizure authority)
+    ///   6. ConfidentialTransferMint (`auto_approve_new_accounts = false`, manual approval)
+    ///   7. ConfidentialTransferFeeConfig (required by SPL Token-2022 whenever
+    ///      `TransferFeeConfig` and `ConfidentialTransferMint` coexist on a mint)
+    ///
+    /// Exact space is computed via `ExtensionType::try_calculate_account_len::<MintState>`,
+    /// and every extension-init instruction runs strictly BEFORE `initialize_mint2`.
+    pub fn create_confidential_seizable_mint(
+        ctx: Context<CreateConfidentialSeizableMint>,
+        decimals: u8,
+        basis_points: u16,
+        maximum_fee: u64,
+        withdraw_withheld_authority_elgamal_pubkey: [u8; 32],
+        auditor_elgamal_pubkey: Option<[u8; 32]>,
+    ) -> Result<()> {
+        let extensions = [
+            ExtensionType::TransferFeeConfig,
+            ExtensionType::MetadataPointer,
+            ExtensionType::DefaultAccountState,
+            ExtensionType::MintCloseAuthority,
+            ExtensionType::PermanentDelegate,
+            ExtensionType::ConfidentialTransferMint,
+            ExtensionType::ConfidentialTransferFeeConfig,
+        ];
+
+        // Phase 1: Exact byte allocation for the mint + all 7 extensions.
+        let space = ExtensionType::try_calculate_account_len::<MintState>(&extensions)?;
+        let lamports = Rent::get()?.minimum_balance(space);
+
+        anchor_lang::system_program::create_account(
+            CpiContext::new(
+                ctx.accounts.system_program.key(),
+                anchor_lang::system_program::CreateAccount {
+                    from: ctx.accounts.payer.to_account_info(),
+                    to: ctx.accounts.mint.to_account_info(),
+                },
+            ),
+            lamports,
+            space as u64,
+            &ctx.accounts.token_program.key(),
+        )?;
+
+        let mint_info = ctx.accounts.mint.to_account_info();
+        let token_program_info = ctx.accounts.token_program.to_account_info();
+        let token_program_key = ctx.accounts.token_program.key();
+        let infos = [mint_info.clone(), token_program_info.clone()];
+
+        // Phase 2: Initialize all 7 extensions strictly BEFORE initialize_mint2.
+        transfer_fee_initialize(
+            CpiContext::new(
+                token_program_key,
+                TransferFeeInitialize {
+                    token_program_id: token_program_info.clone(),
+                    mint: mint_info.clone(),
+                },
+            ),
+            Some(&ctx.accounts.fee_config_authority.key()),
+            Some(&ctx.accounts.withdraw_withheld_authority.key()),
+            basis_points,
+            maximum_fee,
+        )?;
+
+        metadata_pointer_initialize(
+            CpiContext::new(
+                token_program_key,
+                MetadataPointerInitialize {
+                    token_program_id: token_program_info.clone(),
+                    mint: mint_info.clone(),
+                },
+            ),
+            Some(ctx.accounts.payer.key()),
+            Some(ctx.accounts.mint.key()),
+        )?;
+
+        default_account_state_initialize(
+            CpiContext::new(
+                token_program_key,
+                DefaultAccountStateInitialize {
+                    token_program_id: token_program_info.clone(),
+                    mint: mint_info.clone(),
+                },
+            ),
+            &AccountState::Frozen,
+        )?;
+
+        mint_close_authority_initialize(
+            CpiContext::new(
+                token_program_key,
+                MintCloseAuthorityInitialize {
+                    token_program_id: token_program_info.clone(),
+                    mint: mint_info.clone(),
+                },
+            ),
+            Some(&ctx.accounts.close_authority.key()),
+        )?;
+
+        permanent_delegate_initialize(
+            CpiContext::new(
+                token_program_key,
+                PermanentDelegateInitialize {
+                    token_program_id: token_program_info.clone(),
+                    mint: mint_info.clone(),
+                },
+            ),
+            &ctx.accounts.permanent_delegate.key(),
+        )?;
+
+        // Manual approval policy: auto_approve_new_accounts = false.
+        invoke(
+            &confidential_instruction::initialize_mint(
+                &token_program_key,
+                &ctx.accounts.mint.key(),
+                Some(ctx.accounts.confidential_authority.key()),
+                false,
+                auditor_elgamal_pubkey.map(Into::into),
+            )?,
+            &infos,
+        )?;
+
+        // Must be initialized after ConfidentialTransferMint so Token-2022 can
+        // withhold encrypted fees on confidential transfers for this fee-bearing mint.
+        invoke(
+            &confidential_fee_instruction::initialize_confidential_transfer_fee_config(
+                &token_program_key,
+                &ctx.accounts.mint.key(),
+                Some(ctx.accounts.withdraw_withheld_authority.key()),
+                &withdraw_withheld_authority_elgamal_pubkey.into(),
+            )?,
+            &infos,
+        )?;
+
+        // Phase 3: Seal the mint.
+        initialize_mint2(
+            CpiContext::new(token_program_key, InitializeMint2 { mint: mint_info }),
+            decimals,
+            &ctx.accounts.payer.key(),
+            Some(&ctx.accounts.freeze_authority.key()),
+        )?;
+
+        msg!(
+            "confidential seizable mint {} created ({} bytes, manual approval)",
+            ctx.accounts.mint.key(),
+            space
+        );
+        Ok(())
+    }
+
+    /// Issuer manual approval for a holder's configured confidential account
+    /// (required when `ConfidentialTransferMint.auto_approve_new_accounts == false`).
+    pub fn approve_confidential_account(ctx: Context<ApproveConfidentialAccount>) -> Result<()> {
+        {
+            let mint_info = ctx.accounts.mint.to_account_info();
+            let mint_data = mint_info.try_borrow_data()?;
+            let _mint_state = StateWithExtensions::<MintState>::unpack(&mint_data)?;
+
+            let token_info = ctx.accounts.token_account.to_account_info();
+            let token_data = token_info.try_borrow_data()?;
+            let token_state = StateWithExtensions::<TokenAccountState>::unpack(&token_data)?;
+            require_keys_eq!(
+                token_state.base.mint,
+                ctx.accounts.mint.key(),
+                MintError::MintMismatch
+            );
+        }
+
+        let ix = confidential_instruction::approve_account(
+            &ctx.accounts.token_program.key(),
+            &ctx.accounts.token_account.key(),
+            &ctx.accounts.mint.key(),
+            &ctx.accounts.confidential_authority.key(),
+            &[],
+        )?;
+        invoke(
+            &ix,
+            &[
+                ctx.accounts.token_account.to_account_info(),
+                ctx.accounts.mint.to_account_info(),
+                ctx.accounts.confidential_authority.to_account_info(),
+                ctx.accounts.token_program.to_account_info(),
+            ],
+        )?;
+
+        msg!(
+            "approved confidential account {}",
+            ctx.accounts.token_account.key()
+        );
+        Ok(())
+    }
+
+    /// Seizes public `Account.amount` tokens via `PermanentDelegate` using
+    /// `transfer_checked_with_fee` with dynamically computed epoch fee.
+    pub fn permanent_delegate_seize_with_fee(
+        ctx: Context<PermanentDelegateSeize>,
+        amount: u64,
+    ) -> Result<()> {
+        let (decimals, expected_fee) = {
+            let mint_info = ctx.accounts.mint.to_account_info();
+            let mint_data = mint_info.try_borrow_data()?;
+            let mint_state = StateWithExtensions::<MintState>::unpack(&mint_data)?;
+
+            let source_info = ctx.accounts.source.to_account_info();
+            let source_data = source_info.try_borrow_data()?;
+            let source_state = StateWithExtensions::<TokenAccountState>::unpack(&source_data)?;
+            require_keys_eq!(
+                source_state.base.mint,
+                ctx.accounts.mint.key(),
+                MintError::MintMismatch
+            );
+
+            let fee_config = mint_state.get_extension::<TransferFeeConfig>()?;
+            let fee = fee_config
+                .calculate_epoch_fee(Clock::get()?.epoch, amount)
+                .ok_or(MintError::FeeCalculationOverflow)?;
+            (mint_state.base.decimals, fee)
+        };
+
+        transfer_checked_with_fee(
+            CpiContext::new(
+                ctx.accounts.token_program.key(),
+                TransferCheckedWithFee {
+                    token_program_id: ctx.accounts.token_program.to_account_info(),
+                    source: ctx.accounts.source.to_account_info(),
+                    mint: ctx.accounts.mint.to_account_info(),
+                    destination: ctx.accounts.destination.to_account_info(),
+                    authority: ctx.accounts.permanent_delegate.to_account_info(),
+                },
+            ),
+            amount,
+            decimals,
+            expected_fee,
+        )?;
+
+        msg!(
+            "permanent delegate seized {} (fee {}) without holder consent",
+            amount,
+            expected_fee
+        );
+        Ok(())
+    }
+
+    /// Freezes a sanctioned account via `freeze_authority` (trapping both public
+    /// and confidential balances against further deposits, transfers, or withdrawals).
+    pub fn freeze_sanctioned_account(ctx: Context<FreezeSanctionedAccount>) -> Result<()> {
+        {
+            let mint_info = ctx.accounts.mint.to_account_info();
+            let mint_data = mint_info.try_borrow_data()?;
+            let _mint_state = StateWithExtensions::<MintState>::unpack(&mint_data)?;
+
+            let token_info = ctx.accounts.token_account.to_account_info();
+            let token_data = token_info.try_borrow_data()?;
+            let token_state = StateWithExtensions::<TokenAccountState>::unpack(&token_data)?;
+            require_keys_eq!(
+                token_state.base.mint,
+                ctx.accounts.mint.key(),
+                MintError::MintMismatch
+            );
+        }
+
+        freeze_account(CpiContext::new(
+            ctx.accounts.token_program.key(),
+            FreezeAccount {
+                account: ctx.accounts.token_account.to_account_info(),
+                mint: ctx.accounts.mint.to_account_info(),
+                authority: ctx.accounts.freeze_authority.to_account_info(),
+            },
+        ))?;
+
+        msg!(
+            "froze sanctioned account {}",
+            ctx.accounts.token_account.key()
+        );
+        Ok(())
+    }
 }
 
 
@@ -673,8 +1176,133 @@ pub struct PermanentDelegateSeize<'info> {
 }
  
 
+#[derive(Accounts)]
+pub struct CreateRemittanceMint<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    /// CHECK: created and initialized in the handler with exact extension sizing.
+    #[account(mut, signer)]
+    pub mint: UncheckedAccount<'info>,
+
+    /// CHECK: stored as the mint's freeze_authority for DefaultAccountState::Frozen.
+    pub freeze_authority: UncheckedAccount<'info>,
+
+    /// CHECK: stored as the mint's MintCloseAuthority.
+    pub close_authority: UncheckedAccount<'info>,
+
+    /// CHECK: stored as transfer_fee_config_authority.
+    pub fee_config_authority: UncheckedAccount<'info>,
+
+    /// CHECK: stored as withdraw_withheld_authority.
+    pub withdraw_withheld_authority: UncheckedAccount<'info>,
+
+    pub token_program: Interface<'info, TokenInterface>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct KycUnfreezeAccount<'info> {
+    /// CHECK: validated via StateWithExtensions::<TokenAccountState>::unpack and Token-2022.
+    #[account(mut, owner = token_program.key())]
+    pub token_account: UncheckedAccount<'info>,
+
+    /// CHECK: validated via StateWithExtensions::<MintState>::unpack and Token-2022.
+    #[account(owner = token_program.key())]
+    pub mint: UncheckedAccount<'info>,
+
+    pub freeze_authority: Signer<'info>,
+    pub token_program: Interface<'info, TokenInterface>,
+}
+
+#[derive(Accounts)]
+pub struct RemittanceTransferWithFee<'info> {
+    /// CHECK: validated via StateWithExtensions::<TokenAccountState>::unpack and Token-2022.
+    #[account(mut, owner = token_program.key())]
+    pub source: UncheckedAccount<'info>,
+
+    /// CHECK: validated via StateWithExtensions::<MintState>::unpack and Token-2022.
+    #[account(owner = token_program.key())]
+    pub mint: UncheckedAccount<'info>,
+
+    /// CHECK: validated via StateWithExtensions::<TokenAccountState>::unpack and Token-2022.
+    #[account(mut, owner = token_program.key())]
+    pub destination: UncheckedAccount<'info>,
+
+    pub authority: Signer<'info>,
+    pub token_program: Interface<'info, TokenInterface>,
+}
+
+#[derive(Accounts)]
+pub struct CreateConfidentialSeizableMint<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    /// CHECK: created and initialized in the handler with exact 7-extension sizing.
+    #[account(mut, signer)]
+    pub mint: UncheckedAccount<'info>,
+
+    /// CHECK: stored as the mint's freeze_authority.
+    pub freeze_authority: UncheckedAccount<'info>,
+
+    /// CHECK: stored as MintCloseAuthority.
+    pub close_authority: UncheckedAccount<'info>,
+
+    /// CHECK: stored as PermanentDelegate seizure authority.
+    pub permanent_delegate: UncheckedAccount<'info>,
+
+    /// CHECK: stored as ConfidentialTransferMint authority (issuer manual approver).
+    pub confidential_authority: UncheckedAccount<'info>,
+
+    /// CHECK: stored as transfer_fee_config_authority.
+    pub fee_config_authority: UncheckedAccount<'info>,
+
+    /// CHECK: stored as withdraw_withheld_authority (both public and confidential fees).
+    pub withdraw_withheld_authority: UncheckedAccount<'info>,
+
+    pub token_program: Interface<'info, TokenInterface>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct ApproveConfidentialAccount<'info> {
+    /// CHECK: validated via StateWithExtensions::<TokenAccountState>::unpack and Token-2022.
+    #[account(mut, owner = token_program.key())]
+    pub token_account: UncheckedAccount<'info>,
+
+    /// CHECK: validated via StateWithExtensions::<MintState>::unpack and Token-2022.
+    #[account(owner = token_program.key())]
+    pub mint: UncheckedAccount<'info>,
+
+    pub confidential_authority: Signer<'info>,
+    pub token_program: Interface<'info, TokenInterface>,
+}
+
+#[derive(Accounts)]
+pub struct FreezeSanctionedAccount<'info> {
+    /// CHECK: validated via StateWithExtensions::<TokenAccountState>::unpack and Token-2022.
+    #[account(mut, owner = token_program.key())]
+    pub token_account: UncheckedAccount<'info>,
+
+    /// CHECK: validated via StateWithExtensions::<MintState>::unpack and Token-2022.
+    #[account(owner = token_program.key())]
+    pub mint: UncheckedAccount<'info>,
+
+    pub freeze_authority: Signer<'info>,
+    pub token_program: Interface<'info, TokenInterface>,
+}
+
+
 #[error_code]
 pub enum MintError {
     #[msg("mint carries an extension this program has not been written to handle")]
     UnsupportedExtension,
+    #[msg("transfer fee calculation overflowed")]
+    FeeCalculationOverflow,
+    #[msg("token account mint does not match the provided mint")]
+    MintMismatch,
+    #[msg("signer is not the mint's freeze authority")]
+    InvalidFreezeAuthority,
+    #[msg("token account is not currently frozen")]
+    AccountNotFrozen,
 }
